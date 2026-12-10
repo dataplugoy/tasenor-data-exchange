@@ -1,4 +1,4 @@
-import { AccountModelData, AccountNumber, AdditionalTransferInfo, Asset, DocumentModelData, EntryModelData, ID, Language, PeriodModelData, StockBookkeeping, StockChangeData, Token } from '@tasenor/common'
+import { AccountModelData, AccountNumber, AdditionalTransferInfo, Asset, DocumentModelData, EntryModelData, ID, Language, PeriodModelData, StockBookkeeping, StockChangeData, Token, warning } from '@tasenor/common'
 import { OutputItemModel } from '../models/OutputItemModel'
 import { ProjectSettings } from '../types/API/Project'
 import { TasenorDriverSettings } from '../types/DriverSettings'
@@ -19,6 +19,16 @@ import { t } from '../lib/i18n/t'
 import { HTTPException } from '../exceptions/HTTPException'
 
 /**
+ * Name information of an asset for the asset table of Tasenor.
+ */
+export interface TasenorAssetInfo {
+  type: 'stock' | 'crypto'
+  ticker: string
+  name: string
+  source: string
+}
+
+/**
  * A document of a period with its entries.
  */
 type DocumentWithEntries = DocumentModelData & {
@@ -32,6 +42,8 @@ export class TasenorDriver extends OutputDriver {
 
   private periods: PeriodModelData[]
   private accounts: Record<AccountNumber, AccountModelData>
+  // Assets whose names have already been sent, as `type:ticker`.
+  private namesSent: Set<string> = new Set()
 
   constructor(settings: TasenorDriverSettings, projectSettings: ProjectSettings, setup: Setup = {}) {
     super(settings, projectSettings, setup, 'TASENOR')
@@ -348,7 +360,67 @@ export class TasenorDriver extends OutputDriver {
       throw err
     }
 
+    await this.sendAssetNames(tx)
+
     return ret as RemoteId
+  }
+
+  /**
+   * Collect asset names known from the ticker answers of the flow plan, mapping a ticker to its name.
+   * Only answers that look like names, having a space, are used: the rest are alternative codes of
+   * the ticker. If several names map to the same ticker, the first one is used.
+   */
+  assetNames(): Record<string, string> {
+    const names: Record<string, string> = {}
+    for (const [name, ticker] of Object.entries(this.setup.tickers || {})) {
+      const text = name.trim()
+      if (typeof ticker === 'string' && ticker && /\s/.test(text) && !(ticker in names)) {
+        names[ticker] = text.substring(0, 256)
+      }
+    }
+    return names
+  }
+
+  /**
+   * Find names for the assets of a transaction not yet sent to Tasenor.
+   */
+  assetInfo(tx: Transaction): TasenorAssetInfo[] {
+    const names = this.assetNames()
+    const infos: Record<string, TasenorAssetInfo> = {}
+    for (const line of tx.lines) {
+      const ticker = line.extras && line.extras.asset ? `${line.extras.asset}` : null
+      const match = /^(STOCK|CRYPTO)_/.exec(`${line.account}`)
+      if (!ticker || !match || !names[ticker]) {
+        continue
+      }
+      const type = match[1] === 'CRYPTO' ? 'crypto' : 'stock'
+      const key = `${type}:${ticker}`
+      if (!this.namesSent.has(key)) {
+        infos[key] = { type, ticker, name: names[ticker], source: 'TaDeX' }
+      }
+    }
+    return Object.values(infos)
+  }
+
+  /**
+   * Send the names of the assets of the transaction to the asset table of Tasenor, so that its reports
+   * can show them. A name typed by the user in Tasenor is kept there. Failing to send names does not fail
+   * the delivery: older versions of Tasenor do not have the asset table.
+   */
+  async sendAssetNames(tx: Transaction): Promise<void> {
+    const infos = this.assetInfo(tx)
+    if (!infos.length) {
+      return
+    }
+    try {
+      await this.POST(`/db/${this.settings.database}/asset`, infos)
+    } catch (err) {
+      warning(`Sending asset names to Tasenor database '${this.settings.database}' failed: ${err}`)
+    }
+    // Do not try again in this run, whether it succeeded or not.
+    for (const info of infos) {
+      this.namesSent.add(`${info.type}:${info.ticker}`)
+    }
   }
 
   needConfiguredAccounts(): boolean {
